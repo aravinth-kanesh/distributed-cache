@@ -33,10 +33,6 @@ Implement in Go rather than Rust, C++, or Java.
 - **Gave up**: Rust's zero-cost abstractions, C++'s raw performance
 - **Gained**: Faster development, simpler deployment, excellent tooling
 
-### Interview Answer
-
-> "I chose Go for its lightweight concurrency model - goroutines use 2KB vs 1MB for OS threads, allowing me to handle 1000+ concurrent connections efficiently. The race detector helped catch concurrency bugs during development. While Rust would offer marginally better performance, Go's development velocity was more valuable for this project."
-
 ---
 
 ## 2. Concurrency: Sharded Map with 256 Partitions
@@ -55,14 +51,13 @@ Use a sharded map with 256 independent shards, each with its own RWMutex.
 
 ### Why 256 Shards?
 
-```
-Contention probability = 1 - (1 - 1/N)^C
-where N = shards, C = concurrent clients
+With 1,000 clients hitting the map at the same moment, the average number per shard is:
 
-For N=256, C=1000: P(contention) ≈ 0.98% per operation
-For N=64, C=1000: P(contention) ≈ 3.8% per operation
-For N=16, C=1000: P(contention) ≈ 14.7% per operation
-```
+| Shards | Clients per shard |
+|--------|-------------------|
+| 16 | ~63 |
+| 64 | ~16 |
+| 256 | ~4 |
 
 256 provides good contention reduction while keeping memory overhead manageable.
 
@@ -76,10 +71,6 @@ shardIndex := hash & 0xFF  // hash % 256
 // Slow: division instruction
 shardIndex := hash % 256
 ```
-
-### Interview Answer
-
-> "I chose 256 shards as a balance between contention reduction and memory overhead. With 1000 concurrent clients, each shard sees ~4 clients on average. The power-of-2 count enables O(1) shard selection via bit masking rather than expensive modulo division. RWMutex allows concurrent reads within the same shard while serialising writes."
 
 ---
 
@@ -99,13 +90,9 @@ Use xxHash (xxhash64) for key-to-shard mapping.
 
 ### Why xxHash?
 
-1. **Speed**: 3x faster than FNV-1a in benchmarks
+1. **Speed**: Processes 8 bytes or more at a time, where FNV-1a goes byte by byte
 2. **Distribution**: Excellent avalanche properties
 3. **Adoption**: Used by ClickHouse, ScyllaDB, LZ4
-
-### Interview Answer
-
-> "xxHash provides excellent distribution and is about 3x faster than FNV-1a. Good distribution is critical for sharding - I don't want hot shards. The library is well-tested and used in production by ClickHouse and ScyllaDB."
 
 ---
 
@@ -131,10 +118,6 @@ Check expiration on access rather than using background cleanup.
 ### Trade-off
 
 Expired keys consume memory until accessed. For trading systems with frequent access patterns, this is acceptable. For long-tail access patterns, a hybrid approach would be better.
-
-### Interview Answer
-
-> "I chose lazy expiration to avoid background goroutine overhead. In trading systems where data is accessed frequently, expired keys are evicted quickly on access. For systems with long-tail access patterns, I'd implement a hybrid approach with periodic sampling like Redis's activeExpireCycle."
 
 ---
 
@@ -162,10 +145,6 @@ I chose this approach to provide:
 ### Trade-off
 
 More memory per value (RWMutex is 24 bytes). Acceptable for typical use cases where you have thousands, not millions, of complex data structures.
-
-### Interview Answer
-
-> "Each complex data type has its own mutex to enable concurrent access to different keys with the same shard. For example, two LPUSH operations on different lists in the same shard don't block each other. The atomic length counter allows O(1) LLEN without locking."
 
 ---
 
@@ -206,10 +185,6 @@ func IncrBy(key string, delta int64) int64 {
 
 The `Update` function holds the shard lock during the entire callback.
 
-### Interview Answer
-
-> "For atomic operations like INCR, I use a lock-then-modify pattern. The store's Update function takes a callback that receives the current value and returns the new value. The shard mutex is held for the entire callback, guaranteeing atomicity without requiring external synchronisation."
-
 ---
 
 ## 7. Deadlock Prevention in Rename
@@ -241,10 +216,6 @@ func Rename(oldKey, newKey string) {
 }
 ```
 
-### Interview Answer
-
-> "To prevent deadlocks when locking multiple shards, I lock them in consistent address order. Using `unsafe.Pointer` comparison ensures all goroutines acquire locks in the same order, preventing circular wait conditions."
-
 ---
 
 ## 8. Memory Efficiency: Empty Struct for Sets
@@ -264,10 +235,6 @@ map[string]struct{}{}
 
 Go's empty struct `struct{}` has size 0 and all instances share the same address.
 
-### Interview Answer
-
-> "I use `map[string]struct{}` for sets because empty structs have zero size. For a set with 1 million members, this saves 1MB of memory compared to `map[string]bool`."
-
 ---
 
 ## 9. Protocol: RESP (Redis Serialisation Protocol)
@@ -284,10 +251,6 @@ Implement RESP for wire protocol, making the cache compatible with Redis clients
 ### Trade-off
 
 RESP is less efficient than a custom binary protocol. For this project, ecosystem compatibility outweighs the ~10% protocol overhead.
-
-### Interview Answer
-
-> "I chose RESP for Redis compatibility. This lets me use existing tools like `redis-cli` and `redis-benchmark` for testing. The protocol overhead is acceptable, and the debugging benefits of a text-based protocol are significant during development."
 
 ---
 
@@ -308,10 +271,6 @@ Go's race detector found several issues during development:
 2. Missing lock in early INCR implementation
 3. Unsafe map iteration
 
-### Interview Answer
-
-> "I run all tests with Go's race detector enabled. It caught several concurrency bugs during development, including a race condition in my initial INCR implementation. The 2-10x slowdown is acceptable during testing for the bugs it catches."
-
 ---
 
 ## 11. Persistence: AOF + Binary Snapshots
@@ -321,24 +280,20 @@ Use two complementary persistence mechanisms — an append-only file for command
 
 ### AOF Design
 
-The AOF hook sits in `Handler.Execute()` — a single `if` block after the command succeeds. No individual command handlers are modified. I use a buffered channel (64K slots) with a dedicated writer goroutine that drains in batches, amortising syscall overhead. Non-blocking send on the hot path means the AOF never stalls command execution.
+The AOF hook sits in `Handler.Execute()` — a single `if` block after the command succeeds. No individual command handlers are modified. I use a buffered channel (64K slots) with a dedicated writer goroutine that drains in batches, amortising syscall overhead. Non-blocking send on the hot path means the AOF never stalls command execution. The trade-off is that if the buffer fills up, entries are dropped from the log with a warning.
 
 Three fsync policies:
-- `always` — maximum durability, at most 1 command lost
-- `everysec` — default, lose at most 1 second of data on crash
+- `always` — fsync after every batch, smallest loss window (the client's reply doesn't wait for it)
+- `everysec` — default, lose about the last second of data on crash
 - `no` — OS decides, fastest but unbounded loss window
 
 ### Snapshot Design
 
-I iterate shards sequentially. For each shard: copy map references under RLock (fast pointer copies), release lock, then encode outside any lock. At most 1/256th of writes are briefly blocked at any moment. Binary format with CRC-32C checksums (hardware-accelerated via SSE 4.2).
+I iterate shards sequentially. For each shard: copy map references under RLock (fast pointer copies), release lock, then encode outside any lock. At most 1/256th of writes are briefly blocked at any moment. Binary format with CRC-32C checksums (hardware-accelerated where the CPU supports it).
 
 ### AOF Rewrite
 
 Iterates the store via `ForEachShard`, emitting the minimal command set (1000 INCRs become one SET). Writes to a temp file while the original AOF keeps logging. On completion, atomically renames.
-
-### Interview Answer
-
-> "I use two persistence mechanisms: AOF for command-level durability and binary snapshots for fast recovery. The AOF hook is decoupled from the hot path via a buffered channel — the writer goroutine drains in batches and fsyncs according to policy. Snapshots iterate shards sequentially, copying map references under RLock then encoding outside the lock, so at most 1/256th of writes are briefly blocked."
 
 ---
 
@@ -346,6 +301,9 @@ Iterates the store via `ForEachShard`, emitting the minimal command set (1000 IN
 
 ### Decision
 Implement Redis-style async replication with full and partial resync via a bounded ring buffer backlog.
+
+### Status
+Still in progress: a new replica stays empty if the primary already has data.
 
 ### Backlog Design
 
@@ -363,10 +321,6 @@ I check this in `Execute()` before dispatch, so no individual command handler ne
 
 I extracted `ExecuteReplayCommand` as an exported function so both Recovery (AOF replay) and the slave's `StoreApplier` share the same command execution logic — a single ~200-line switch statement rather than duplicate code.
 
-### Interview Answer
-
-> "I use async replication following Redis's model. The master writes mutations to a 1MB ring buffer backlog and each slave's goroutine independently reads from it. For PSYNC, I implemented connection hijacking — the socket switches from request-response to unidirectional streaming without closing. Partial resync from the backlog avoids expensive full snapshots when slaves reconnect quickly."
-
 ---
 
 ## 13. Observability: Prometheus Metrics
@@ -379,10 +333,6 @@ Expose all internal metrics via a Prometheus `/metrics` endpoint on a separate H
 I use a custom `prometheus.Collector` that pulls current values from the existing atomic counters on each scrape. This means the metrics collection has zero impact on the hot path — the per-shard counters (gets, sets, hits, misses) are already lock-free atomics. For command-level latency, I add a `time.Since(start)` observation in `Execute()`, guarded behind a nil check so the handler works without metrics.
 
 The metrics HTTP server runs on a separate port (default 9090) from the Redis protocol port (6379).
-
-### Interview Answer
-
-> "I expose all metrics via Prometheus using a custom Collector that scrapes the existing atomic counters on each scrape interval. There's zero overhead on the command hot path for store-level metrics since they're already lock-free atomics. For per-command latency histograms, I add one `time.Now()` call at the start of Execute and observe the duration after dispatch."
 
 ---
 
