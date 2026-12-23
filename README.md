@@ -66,7 +66,7 @@ The reasoning behind each choice is in [docs/design-decisions.md](docs/design-de
 
 ## Known limitations
 
-- Replication (`--replicaof`) is still in progress. A new replica stays empty if the primary already has data.
+- Replication (`--replicaof`) is asynchronous. Writes made during a replica's first sync can be applied twice, which matters for commands like `INCR`, and simultaneous writes to the same key can reach replicas in a different order.
 - If writes arrive faster than the disk can keep up and the log's buffer fills, entries are dropped from the log with a warning. They stay in memory, but wouldn't survive a crash.
 
 ## Configuration
