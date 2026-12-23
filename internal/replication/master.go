@@ -40,6 +40,10 @@ type ConnectedSlave struct {
 	state    SlaveConnState
 	offset   atomic.Int64 // last ACK-ed offset from this slave
 	lastPing time.Time
+
+	// notify wakes this slave's streaming goroutine. It is closed when
+	// the slave is removed.
+	notify chan struct{}
 }
 
 // MasterState manages all replication logic when this server is a master.
@@ -58,10 +62,11 @@ type MasterState struct {
 	slaves map[uint64]*ConnectedSlave
 	nextID atomic.Uint64
 
-	// notify is a buffered channel (size 1). FeedCommand does a
-	// non-blocking send to wake slave goroutines. Multiple feeds
-	// between reads coalesce into a single wake-up.
-	notify chan struct{}
+	// notifiers holds each slave's notify channel (buffered, size 1).
+	// FeedCommand does a non-blocking send to each, so multiple feeds
+	// between reads coalesce into a single wake-up per slave.
+	notifyMu  sync.RWMutex
+	notifiers map[uint64]chan struct{}
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -77,7 +82,7 @@ func NewMasterState(rs *ReplState, sm *store.ShardedMap, snap *persistence.Snaps
 		snapEngine: snap,
 		pcfg:       pcfg,
 		slaves:     make(map[uint64]*ConnectedSlave),
-		notify:     make(chan struct{}, 1),
+		notifiers:  make(map[uint64]chan struct{}),
 		ctx:        ctx,
 		cancel:     cancel,
 	}
@@ -108,10 +113,14 @@ func (m *MasterState) FeedCommand(data []byte) {
 	m.backlog.Write(data)
 	m.replState.AddOffset(int64(len(data)))
 
-	// Non-blocking notify: wake slave goroutines
-	select {
-	case m.notify <- struct{}{}:
-	default:
+	// Non-blocking notify: wake every slave goroutine
+	m.notifyMu.RLock()
+	defer m.notifyMu.RUnlock()
+	for _, notify := range m.notifiers {
+		select {
+		case notify <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -129,7 +138,13 @@ func (m *MasterState) HandlePSYNC(conn net.Conn, reader *protocol.Reader, replID
 		reader: reader,
 		addr:   conn.RemoteAddr().String(),
 		state:  SlaveStateHandshake,
+		notify: make(chan struct{}, 1),
 	}
+
+	// Register before syncing so writes made during the sync leave a wake-up
+	m.notifyMu.Lock()
+	m.notifiers[id] = slave.notify
+	m.notifyMu.Unlock()
 
 	m.mu.Lock()
 	m.slaves[id] = slave
@@ -246,7 +261,13 @@ func (m *MasterState) performFullSync(slave *ConnectedSlave) {
 	}
 
 	// Send any backlog commands that accumulated during the snapshot
-	if gap, err := m.backlog.Slice(preSnapOffset); err == nil && len(gap) > 0 {
+	gap, err := m.backlog.Slice(preSnapOffset)
+	if err != nil {
+		log.Printf("replication: slave %s fell behind during full sync: %v", slave.addr, err)
+		m.removeSlave(slave.id)
+		return
+	}
+	if len(gap) > 0 {
 		if _, err := slave.writer.Write(gap); err != nil {
 			log.Printf("replication: failed to send backlog gap to %s: %v", slave.addr, err)
 			m.removeSlave(slave.id)
@@ -261,7 +282,7 @@ func (m *MasterState) performFullSync(slave *ConnectedSlave) {
 
 	slave.mu.Lock()
 	slave.state = SlaveStateOnline
-	slave.offset.Store(m.backlog.CurrentOffset())
+	slave.offset.Store(preSnapOffset + int64(len(gap)))
 	slave.mu.Unlock()
 
 	log.Printf("replication: full sync complete for slave %s, entering streaming", slave.addr)
@@ -303,7 +324,7 @@ func (m *MasterState) performPartialSync(slave *ConnectedSlave, fromOffset int64
 
 	slave.mu.Lock()
 	slave.state = SlaveStateOnline
-	slave.offset.Store(m.backlog.CurrentOffset())
+	slave.offset.Store(fromOffset + int64(len(gap)))
 	slave.mu.Unlock()
 
 	log.Printf("replication: partial sync complete for slave %s, entering streaming", slave.addr)
@@ -352,7 +373,11 @@ func (m *MasterState) streamToSlave(slave *ConnectedSlave) {
 
 	for {
 		select {
-		case <-m.notify:
+		case _, open := <-slave.notify:
+			if !open {
+				return
+			}
+
 			// New data available in the backlog
 			data, err := m.backlog.Slice(lastSent)
 			if err != nil {
@@ -380,7 +405,8 @@ func (m *MasterState) streamToSlave(slave *ConnectedSlave) {
 			}
 			slave.mu.Unlock()
 
-			lastSent = m.backlog.CurrentOffset()
+			// Advance by what was sent: more may have arrived since Slice
+			lastSent += int64(len(data))
 			slave.offset.Store(lastSent)
 
 		case <-m.ctx.Done():
@@ -397,6 +423,12 @@ func (m *MasterState) removeSlave(id uint64) {
 	if slave, ok := m.slaves[id]; ok {
 		slave.conn.Close()
 		delete(m.slaves, id)
+
+		m.notifyMu.Lock()
+		delete(m.notifiers, id)
+		close(slave.notify)
+		m.notifyMu.Unlock()
+
 		log.Printf("replication: removed slave %s", slave.addr)
 	}
 }
