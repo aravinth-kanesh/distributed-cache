@@ -56,11 +56,12 @@ type SlaveState struct {
 	pcfg      persistence.Config
 	applier   *StoreApplier
 
-	mu        sync.Mutex
-	conn      net.Conn
-	reader    *protocol.Reader
-	writer    *protocol.Writer
-	connected bool
+	mu         sync.Mutex
+	conn       net.Conn
+	reader     *protocol.Reader
+	connReader *bufio.Reader
+	writer     *protocol.Writer
+	connected  bool
 
 	listenPort int // this server's listening port, sent to master via REPLCONF
 
@@ -149,7 +150,8 @@ func (s *SlaveState) run(host string, port int) {
 
 		s.mu.Lock()
 		s.conn = conn
-		s.reader = protocol.NewReader(conn)
+		s.connReader = bufio.NewReaderSize(conn, 64*1024)
+		s.reader = protocol.NewReaderFromBufio(s.connReader)
 		s.writer = protocol.NewWriter(conn)
 		s.connected = true
 		s.mu.Unlock()
@@ -274,7 +276,7 @@ func (s *SlaveState) receiveFullSync() error {
 
 	// Read exactly size bytes of snapshot data
 	snapData := make([]byte, size)
-	if _, err := io.ReadFull(s.conn, snapData); err != nil {
+	if _, err := io.ReadFull(s.connReader, snapData); err != nil {
 		return fmt.Errorf("reading snapshot data: %w", err)
 	}
 
@@ -355,15 +357,10 @@ func (s *SlaveState) sendCommand(parts ...string) error {
 // I use this for the handshake phase where I need to parse simple
 // RESP responses without the full protocol reader.
 func (s *SlaveState) readLine() (string, error) {
-	// Use a bufio.Reader for line reading during handshake
-	br := bufio.NewReader(s.conn)
-	line, err := br.ReadString('\n')
+	line, err := s.connReader.ReadString('\n')
 	if err != nil {
 		return "", err
 	}
-	// Re-create the protocol reader with the bufio reader so it
-	// picks up any buffered data
-	s.reader = protocol.NewReaderFromBufio(br)
 	return strings.TrimRight(line, "\r\n"), nil
 }
 
