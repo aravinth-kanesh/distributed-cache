@@ -303,7 +303,7 @@ Iterates the store via `ForEachShard`, emitting the minimal command set (1000 IN
 Implement Redis-style async replication with full and partial resync via a bounded ring buffer backlog.
 
 ### Status
-Still in progress: a new replica stays empty if the primary already has data.
+Working, with known gaps: writes made during a replica's first sync can be applied twice, and simultaneous writes to the same key can reach replicas in a different order.
 
 ### Backlog Design
 
