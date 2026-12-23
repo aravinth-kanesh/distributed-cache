@@ -1,121 +1,73 @@
-# DCache - High-Performance Distributed In-Memory Cache
+# DCache
 
-A Redis-compatible, high-performance distributed in-memory cache built in Go.
+A Redis-compatible in-memory cache in Go. It serves 120,000+ GETs a second over TCP at under 1ms p99, and recovers its data after a crash.
 
-## Features
+- **80+ commands** across strings, lists, hashes, sets and key expiry
+- **Redis protocol (RESP)**, so you can talk to it with `redis-cli`
+- **Crash recovery** from an append-only log and checksummed (CRC-32C) snapshots
+- **256-shard map**, so clients working on different keys rarely wait for the same lock
+- **Prometheus metrics** with per-command latency histograms, plus a Docker Compose stack with Grafana
 
-- **Core Store**: 256-shard concurrent map with RWMutex per shard, xxHash, 4 data types (string, list, hash, set)
-- **RESP Protocol**: Full Redis wire compatibility; works with `redis-cli`, `redis-benchmark`, and all Redis client libraries
-- **Persistence**: Append-only file (AOF) with configurable fsync + binary snapshots with CRC-32C checksums
-- **Replication**: Async master-slave replication with PSYNC, full/partial resync, and connection hijacking
-- **Observability**: Prometheus metrics on `/metrics` with per-command latency histograms
-- **80+ Commands**: Complete coverage of string, list, hash, set, key management, and server commands
+## Performance
 
-## Performance Highlights
+Measured over TCP with 50 connections and no pipelining:
 
-| Operation | Throughput | Latency |
-|-----------|------------|---------|
-| GET (parallel) | **50M+ ops/sec** | 22.73 ns |
-| SET (parallel) | **42M+ ops/sec** | 27.23 ns |
-| Mixed 80/20 | **33M+ ops/sec** | 36.49 ns |
-| DELETE | **65M+ ops/sec** | 18.07 ns |
+| Operation | Throughput | p50 | p99 |
+|-----------|------------|-----|-----|
+| GET | ~124,000 ops/sec | 0.39 ms | 0.8 ms |
+| SET | ~84,000 ops/sec | 0.42 ms | 2.4 ms |
 
-*Benchmarked on Apple Macbook Air M2, 8 cores*
+After a `kill -9`, it replayed a 500,000-command log and restored all 100,000 keys in 183 ms.
 
-## Quick Start
+*Median of 3 runs on an Apple M5 Pro, with the client on the same machine, 100,000 keys, 3-byte values and the append-only log on (fsync every second).*
+
+`make redis-bench` runs a similar test with `redis-benchmark`, with the log off. `make bench` times the map on its own, without the network or protocol.
+
+## Quick start
+
+Requires Go 1.25.6 or newer.
 
 ```bash
-# Clone and build
-git clone https://github.com/aravinth/distributed-cache
+git clone https://github.com/aravinth-kanesh/distributed-cache
 cd distributed-cache
 make build
-
-# Run the server
 ./dcache
-
-# Or with all options
-./dcache --port 6379 --appendonly --aof-fsync everysec --save-interval 300 --metrics-port 9090
 ```
 
-### Connect with redis-cli
+Then, from another terminal:
 
 ```bash
-redis-cli
-> PING
-PONG
-> SET mykey "hello"
-OK
-> GET mykey
-"hello"
-> LPUSH mylist a b c
-(integer) 3
-> HSET myhash name dcache version 1
-(integer) 2
-> SADD myset x y z
-(integer) 3
-> INFO
+redis-cli SET mykey "hello"
+redis-cli GET mykey
 ```
 
-### Replication
+To run it with Prometheus and Grafana:
 
 ```bash
-# Terminal 1: Start master
-./dcache --port 6379
-
-# Terminal 2: Start slave
-./dcache --port 6380 --replicaof localhost:6379
-
-# Write to master, read from slave
-redis-cli -p 6379 SET hello world
-redis-cli -p 6380 GET hello    # → "world"
-```
-
-### Docker
-
-```bash
-# Start dcache + Prometheus + Grafana
 docker compose up --build
-
 # dcache on :6379, metrics on :9090, Prometheus on :9091, Grafana on :3000
 ```
 
-## Architecture
+## How it works
 
 ```
-  Client ──→ TCP Server (connection-per-goroutine)
-                 │
-                 ▼
-          RESP Protocol Parser
-                 │
-                 ▼
-          Command Handler (Execute)
-           │    │    │    │
-           ▼    ▼    ▼    ▼
-         String List Hash  Set      ← Data Type Operations
-           │    │    │    │
-           └────┴────┴────┘
-                 │
-                 ▼
-          Sharded Map (256 shards, RWMutex per shard)
-                 │
-        ┌────────┼────────┐
-        ▼        ▼        ▼
-     AOF Log   Backlog   Metrics
-     (disk)   (ring buf)  (Prometheus)
-        │        │
-        ▼        ▼
-    Recovery   Slaves
+Client -> TCP server (one goroutine per connection)
+       -> RESP parser
+       -> command handler -> append-only log, metrics
+       -> 256-shard map (one RWMutex per shard)
 ```
 
-### Command Execution Flow
+- **Sharding:** xxHash picks the shard with a bit mask (`hash & 0xFF`). `RENAME` can need two shards, so it always locks them in address order to avoid deadlocks.
+- **Durability:** a background goroutine writes commands to the append-only log and syncs it every second by default, so a crash can lose the last second or so of writes.
+- **Recovery:** on startup it loads the latest snapshot, then replays the log.
+- **Expiry:** expired keys are removed when they're next read, so there's no background scan, but unread keys hold memory until then.
 
-Every command passes through `Handler.Execute()`, which is the single hook point for:
+The reasoning behind each choice is in [docs/design-decisions.md](docs/design-decisions.md).
 
-1. **Slave read-only guard** - reject writes when operating as a slave
-2. **Command dispatch** - route to the appropriate handler
-3. **Metrics** - increment command counter, observe latency histogram
-4. **AOF hook** - log successful mutating commands for durability
-5. **Replication hook** - feed successful mutations to connected slaves
+## Known limitations
+
+- Replication (`--replicaof`) is still in progress. A new replica stays empty if the primary already has data.
+- If writes arrive faster than the disk can keep up and the log's buffer fills, entries are dropped from the log with a warning. They stay in memory, but wouldn't survive a crash.
 
 ## Configuration
 
@@ -124,204 +76,24 @@ Every command passes through `Handler.Execute()`, which is the single hook point
 | `--port` | `6379` | TCP port |
 | `--maxclients` | `10000` | Maximum concurrent connections |
 | `--timeout` | `300` | Idle connection timeout (seconds) |
-| `--dir` | `data/` | Data directory for persistence |
-| `--appendonly` | `true` | Enable append-only file |
-| `--aof-fsync` | `everysec` | AOF fsync policy: `always`, `everysec`, `no` |
-| `--save-interval` | `300` | Snapshot interval in seconds (0 = disabled) |
-| `--replicaof` | | Make this server a replica: `host:port` |
-| `--repl-backlog-size` | `1048576` | Replication backlog size (bytes) |
-| `--metrics-port` | `9090` | Prometheus HTTP port (0 = disabled) |
+| `--dir` | `data/` | Data directory |
+| `--appendonly` | `true` | Enable the append-only log |
+| `--aof-fsync` | `everysec` | `always`, `everysec` or `no` |
+| `--save-interval` | `300` | Snapshot interval in seconds (0 = off) |
+| `--metrics-port` | `9090` | Prometheus port (0 = off) |
 
-## Monitoring
+## Supported commands
 
-When `--metrics-port` is set, DCache exposes Prometheus metrics at `http://localhost:9090/metrics`.
+- **Server:** PING, ECHO, QUIT, SELECT, INFO, COMMAND, DBSIZE, FLUSHDB, FLUSHALL
+- **Keys:** DEL, EXISTS, EXPIRE, PEXPIRE, PEXPIREAT, TTL, PTTL, PERSIST, TYPE, RENAME, KEYS
+- **Strings:** GET, SET (EX/PX/NX/XX), SETNX, GETSET, MGET, MSET, INCR, INCRBY, DECR, DECRBY, INCRBYFLOAT, APPEND, STRLEN, GETRANGE, SETRANGE
+- **Lists:** LPUSH, RPUSH, LPOP, RPOP, LLEN, LINDEX, LRANGE, LSET, LTRIM, LREM, LINSERT, LPUSHX, RPUSHX, LMOVE
+- **Hashes:** HSET, HGET, HGETALL, HDEL, HEXISTS, HLEN, HKEYS, HVALS, HMGET, HMSET, HSETNX, HINCRBY, HINCRBYFLOAT, HSTRLEN
+- **Sets:** SADD, SREM, SISMEMBER, SMISMEMBER, SMEMBERS, SCARD, SPOP, SRANDMEMBER, SMOVE, SUNION, SUNIONSTORE, SINTER, SINTERSTORE, SINTERCARD, SDIFF, SDIFFSTORE
+- **Persistence:** BGSAVE, BGREWRITEAOF, LASTSAVE
 
-### Key Metrics
-
-| Metric | Type | Description |
-|--------|------|-------------|
-| `dcache_commands_total` | Counter | Commands processed (by name) |
-| `dcache_command_duration_seconds` | Histogram | Per-command latency |
-| `dcache_keys_total` | Gauge | Total keys in store |
-| `dcache_cache_hits_total` | Gauge | Cache hit count |
-| `dcache_cache_misses_total` | Gauge | Cache miss count |
-| `dcache_cache_hit_ratio` | Gauge | Hit ratio (0.0–1.0) |
-| `dcache_connections_active` | Gauge | Current connections |
-| `dcache_replication_slaves_connected` | Gauge | Connected replicas |
-| `dcache_snapshot_in_progress` | Gauge | Snapshot running (0/1) |
-
-## Key Design Decisions
-
-### 1. Sharded Map with 256 Partitions
-
-- With 1000 concurrent clients, ~4 clients per shard on average
-- Power of 2 enables O(1) shard selection via bit masking (`hash & 0xFF`)
-- RWMutex provides consistent latency for read-heavy and delete-heavy workloads
-
-### 2. xxHash for Key Distribution
-
-- 3x faster than FNV-1a, excellent distribution (no hot shards)
-- Used by ClickHouse, ScyllaDB, and other high-performance systems
-
-### 3. Lazy Expiration
-
-- Keys checked on access - zero background overhead
-- Trade-off: expired keys consume memory until accessed
-- Suitable for high-frequency access patterns in trading systems
-
-### 4. Lock-Free Metrics
-
-- All counters use `sync/atomic` - zero lock contention for observability
-- Per-shard metrics aggregated on demand
-
-### 5. Persistence: AOF + Snapshots
-
-- **AOF**: Buffered channel (64K), non-blocking `Log()`, configurable fsync
-- **Snapshots**: Shard-by-shard binary encode with CRC-32C checksums
-- **Recovery**: Load latest snapshot, replay AOF tail
-
-### 6. Async Replication
-
-- Master streams mutations via bounded ring buffer backlog (1MB default)
-- Full sync: snapshot transfer + backlog gap
-- Partial sync: backlog slice from last offset
-- Connection hijacking: PSYNC switches from request-response to streaming
-
-## Data Structures
-
-| Type | Implementation | Concurrency |
-|------|----------------|-------------|
-| String | `[]byte` with atomic pointer swap | Lock-free for reads |
-| List | Doubly-linked list | Per-list RWMutex |
-| Hash | `map[string][]byte` | Per-hash RWMutex |
-| Set | `map[string]struct{}` | Per-set RWMutex |
-
-## Supported Commands
-
-**Server**: PING, ECHO, QUIT, SELECT, INFO, COMMAND, DBSIZE, FLUSHDB, FLUSHALL
-
-**Keys**: DEL, EXISTS, EXPIRE, PEXPIRE, TTL, PTTL, PERSIST, TYPE, RENAME, KEYS
-
-**Strings**: GET, SET (EX/PX/NX/XX), SETNX, GETSET, MGET, MSET, INCR, INCRBY, DECR, DECRBY, INCRBYFLOAT, APPEND, STRLEN, GETRANGE, SETRANGE
-
-**Lists**: LPUSH, RPUSH, LPOP, RPOP, LLEN, LINDEX, LRANGE, LSET, LTRIM, LREM, LINSERT, LPUSHX, RPUSHX, LMOVE
-
-**Hashes**: HSET, HGET, HGETALL, HDEL, HEXISTS, HLEN, HKEYS, HVALS, HMGET, HSETNX, HINCRBY, HINCRBYFLOAT, HSTRLEN
-
-**Sets**: SADD, SREM, SISMEMBER, SMISMEMBER, SMEMBERS, SCARD, SPOP, SRANDMEMBER, SMOVE, SUNION, SUNIONSTORE, SINTER, SINTERSTORE, 
-SINTERCARD, SDIFF, SDIFFSTORE
-
-**Persistence**: BGSAVE, BGREWRITEAOF, LASTSAVE
-
-**Replication**: REPLICAOF, SLAVEOF, REPLCONF, PSYNC
-
-## Project Structure
-
-```
-distributed-cache/
-├── cmd/server/main.go          # Entry point with flags + signal handling
-├── internal/
-│   ├── store/                  # 256-shard concurrent map
-│   │   ├── entry.go            # Cache entry with TTL
-│   │   └── shard.go            # ShardedMap + per-shard metrics
-│   ├── datatype/               # Data type operations
-│   │   ├── string.go           # String commands
-│   │   ├── list.go             # Doubly-linked list
-│   │   ├── hash.go             # Hash table
-│   │   └── set.go              # Set operations
-│   ├── protocol/               # RESP wire format
-│   │   ├── resp.go             # Types + sentinels
-│   │   ├── reader.go           # Parser (+ inline support)
-│   │   └── writer.go           # Serialiser
-│   ├── server/                 # TCP server
-│   │   ├── server.go           # Accept loop + graceful shutdown
-│   │   ├── connection.go       # Connection wrapper
-│   │   └── handler.go          # Command routing + hooks
-│   ├── persistence/            # AOF + snapshots
-│   │   ├── config.go           # Persistence config
-│   │   ├── aof.go              # AOF writer (buffered channel)
-│   │   ├── aof_rewrite.go      # AOF compaction
-│   │   ├── snapshot.go         # Binary snapshot engine
-│   │   ├── snapshot_format.go  # Encoder/decoder + CRC-32C
-│   │   ├── recovery.go         # Startup recovery
-│   │   └── mutating.go         # Mutating command set
-│   ├── replication/            # Master-slave replication
-│   │   ├── role.go             # ReplState + role management
-│   │   ├── backlog.go          # Ring buffer for repl stream
-│   │   ├── master.go           # PSYNC, sync, streaming
-│   │   └── slave.go            # Connect, handshake, apply
-│   ├── metrics/                # Prometheus observability
-│   │   ├── prometheus.go       # Collectors + metric definitions
-│   │   └── server.go           # HTTP /metrics endpoint
-│   └── pool/                   # sync.Pool for bufio buffers
-│       └── pool.go
-├── test/
-│   ├── unit/                   # Unit tests
-│   └── benchmark/              # Benchmark suite
-├── docs/
-│   └── design-decisions.md     # Technical decisions explained
-├── scripts/
-│   └── bench.sh                # redis-benchmark harness
-├── Dockerfile                  # Multi-stage build
-├── docker-compose.yml          # dcache + Prometheus + Grafana
-├── prometheus.yml              # Scrape config
-├── Makefile                    # build, test, bench, docker
-└── README.md
-```
-
-## Benchmarks vs Redis
-
-| Operation | DCache | Redis | Notes |
-|-----------|--------|-------|-------|
-| SET (single) | 24M/s | 110K/s | 218x faster |
-| GET (single) | 13M/s | 120K/s | 108x faster |
-| SET (parallel) | 42M/s | N/A | |
-| GET (parallel) | 50M/s | N/A | |
-
-*Note: Redis benchmarks are I/O bound; this comparison shows in-process performance.*
-
-### Running Benchmarks
+## Tests
 
 ```bash
-# Go benchmarks (in-process)
-make bench
-
-# redis-benchmark (over TCP)
-make redis-bench
-```
-
-## Concurrency Model
-
-```go
-// Fine-grained locking: each shard has its own RWMutex
-type ShardedMap struct {
-    shards [256]*Shard  // 256 independent partitions
-}
-
-type Shard struct {
-    mu   sync.RWMutex   // Per-shard lock
-    data map[string]*Entry
-
-    // Lock-free metrics
-    gets    atomic.Uint64
-    sets    atomic.Uint64
-    hits    atomic.Uint64
-    misses  atomic.Uint64
-}
-```
-
-### Avoiding Deadlocks
-
-The `Rename` operation requires locking two shards. Deadlocks are prevented by locking shards in consistent address order:
-
-```go
-func (sm *ShardedMap) Rename(oldKey, newKey string) bool {
-    first, second := oldShard, newShard
-    if uintptr(unsafe.Pointer(oldShard)) > uintptr(unsafe.Pointer(newShard)) {
-        first, second = newShard, oldShard
-    }
-    first.mu.Lock()
-    second.mu.Lock()
-    // ... perform rename ...
-}
+make test    # unit tests with the race detector
 ```
